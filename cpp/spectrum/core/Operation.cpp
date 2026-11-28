@@ -22,6 +22,8 @@ std::unique_ptr<codecs::ICompressor> Operation::makeCompressor(
       .imageSpecification = outputImageSpecification,
       .encodeRequirement = parameters.encodeRequirement,
       .configuration = configuration,
+      .animationFrames = parameters.animationFrames,
+      .animationLoopCount = parameters.animationLoopCount,
   };
 
   return codecs.compressorProvider.compressorFactory(options);

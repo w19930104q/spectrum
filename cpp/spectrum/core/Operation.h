@@ -42,6 +42,8 @@ struct Operation {
     folly::Optional<image::pixel::Specification>
         outputPixelSpecificationRequirement;
     bool preserveXmpMetadata;
+    std::vector<codecs::CompressorOptions::AnimationFrameParams> animationFrames;
+    int animationLoopCount = 0;
   };
 
   IO io;

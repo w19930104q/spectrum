@@ -15,6 +15,7 @@
 #include <folly/Optional.h>
 
 #include <functional>
+#include <vector>
 
 namespace facebook {
 namespace spectrum {
@@ -25,6 +26,12 @@ struct CompressorOptions {
   image::Specification imageSpecification;
   folly::Optional<requirements::Encode> encodeRequirement;
   Configuration configuration;
+
+  struct AnimationFrameParams {
+    int durationMs = 0;
+  };
+  std::vector<AnimationFrameParams> animationFrames{};
+  int animationLoopCount = 0;
 };
 
 /**
