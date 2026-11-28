@@ -91,6 +91,8 @@ Result Spectrum::_run(
   const auto outputImageSpecification =
       rule.recipeFactory()->perform(operation);
 
+  operation.io.sink.commit();
+
   return {
       .ruleName = rule.name,
       .inputImageSpecification = operation.parameters.inputImageSpecification,

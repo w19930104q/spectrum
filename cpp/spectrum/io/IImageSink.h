@@ -54,6 +54,14 @@ class IImageSink {
    */
   std::size_t totalBytesWritten() const;
 
+  /**
+   * Commits the written data to its final destination. For sinks backed by
+   * files, this atomically replaces the target file with the successfully
+   * written content. The default implementation is a no-op.
+   * Must be called after all writes complete successfully.
+   */
+  virtual void commit();
+
  protected:
   IImageSink() = default;
   IImageSink(const IImageSink&) = delete;

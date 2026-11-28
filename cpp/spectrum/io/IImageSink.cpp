@@ -22,6 +22,8 @@ std::size_t IImageSink::totalBytesWritten() const {
   return _totalBytesWritten;
 }
 
+void IImageSink::commit() {}
+
 } // namespace io
 } // namespace spectrum
 } // namespace facebook

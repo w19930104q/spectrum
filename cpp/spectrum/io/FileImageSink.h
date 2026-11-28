@@ -20,12 +20,19 @@ namespace io {
  */
 class FileImageSink : public IEncodedImageSink {
  private:
+  std::string _path;
+  std::string _tmpPath;
   std::ofstream ofs;
+  bool _committed{false};
 
  public:
   /**
    * Creates a file image sink for the given path. If no such file exists, it is
    * created.
+   *
+   * The sink writes to a temporary file first and only replaces the target
+   * file when commit() is called. If the sink is destroyed without commit(),
+   * the temporary file is removed and the target file remains unchanged.
    *
    * @throws SpectrumException if the output stream cannot be initialized
    * (e.g. insufficient permissions, ...).
@@ -36,14 +43,27 @@ class FileImageSink : public IEncodedImageSink {
   // gnustl doesn't mark std::ofstream as movable, and since we have a
   // std::ofstream member variable we can't then use the default move
   // constructor. We can remove the conditional after we've switched to libc++.
-  FileImageSink(FileImageSink&&) = default;
+  FileImageSink(FileImageSink&& other) noexcept
+      : IEncodedImageSink(std::move(other)),
+        _path(std::move(other._path)),
+        _tmpPath(std::move(other._tmpPath)),
+        ofs(std::move(other.ofs)),
+        _committed(other._committed) {
+    other._committed = true;
+  }
 #endif
 
-  ~FileImageSink() override = default;
+  ~FileImageSink() override;
 
   void setConfiguration(
       const image::Size& imageSize,
       const image::pixel::Specification& pixelSpecification) override;
+
+  /**
+   * Atomically replaces the target file with the successfully written content.
+   * After commit, subsequent writes are not allowed.
+   */
+  void commit() override;
 
  protected:
   void _write(const char* const source, const std::size_t length) override;
