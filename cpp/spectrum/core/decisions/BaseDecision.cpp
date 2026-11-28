@@ -52,12 +52,22 @@ BaseDecision BaseDecision::calculate(const Operation& operation) {
       parameters.transformations.resizeRequirement,
       codecs.decompressorProvider.supportedSamplingRatios,
       parameters.transformations.cropRequirement);
+  // When cropping is combined with rotation the crop coordinates are
+  // defined in the original (input) image space.  To keep the canvas
+  // origin, crop coordinates, and save orientation within the same
+  // transform version we must rotate the pixels rather than deferring
+  // the rotation to metadata.  This also makes the output image
+  // specification consistent with the lossless JPEG DCT path.
+  const bool forcePixelRotation =
+      parameters.transformations.cropRequirement.hasValue();
+
   const auto orientation = OrientationDecision::calculate(
       parameters.transformations.rotateRequirement,
       parameters.inputImageSpecification.orientation,
       resize.sizeAfterScaling(),
       operation.configuration,
-      codecs.compressorProvider.supportsSettingMetadata);
+      codecs.compressorProvider.supportsSettingMetadata &&
+          !forcePixelRotation);
 
   return BaseDecision{
       .resize = resize,
