@@ -30,6 +30,13 @@ struct Options {
   Options() = delete;
 
   /**
+   * Optional cancel token. When set to true by an external caller, the
+   * operation will abort at the next safe checkpoint, discard any
+   * half-written output, and leave the source file intact.
+   */
+  std::atomic<bool>* cancelToken = nullptr;
+
+  /**
    * Deprecated API - will be removed.
    * TODO T27151229: Make protected once Android and iOS have the new
    * decode/encode/transcode abstractions

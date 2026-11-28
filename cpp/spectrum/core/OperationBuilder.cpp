@@ -52,6 +52,7 @@ Operation OperationBuilder::_build(
           _buildCodecs(inputImageSpecification.format, options.outputFormat()),
       .parameters = _buildParameters(options, inputImageSpecification),
       .configuration = configuration,
+      .cancelToken = options.cancelToken,
   };
 }
 

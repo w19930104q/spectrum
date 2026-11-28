@@ -20,35 +20,26 @@ namespace spectrum {
 namespace plugins {
 namespace jpeg {
 
-/**
- * The LibJpegSinkManager allows using an ImageSink as the jpeg_destination_mgr
- * in libjpeg. It wraps around an ImageSink and then needs to be registered
- * in the jpeg_compress_struct->dest field.
- */
 class LibJpegSinkManager {
  public:
   explicit LibJpegSinkManager(io::IImageSink& imageSink);
   jpeg_destination_mgr* getLibJpegDestinationManagerPointer();
 
+  io::IImageSink& getWrappedSink();
+  jpeg_destination_mgr* createBufferedDestinationManager(
+      io::IImageSink& bufferedSink);
+
  private:
-  /**
-   * State of libjpeg.
-   */
   struct jpeg_destination_mgr libJpegDestinationManager = {};
-
-  /**
-   * Pointer to the ImageSink
-   */
   io::IImageSink& sink;
-
-  /**
-   * Buffer accessed by libjpeg.
-   */
   std::array<JOCTET, core::DefaultBufferSize> buffer = {};
 
-  //
-  // Hooks
-  //
+  struct BufferedDestState {
+    struct jpeg_destination_mgr mgr = {};
+    io::IImageSink* sink = nullptr;
+    std::array<JOCTET, core::DefaultBufferSize> buffer = {};
+  };
+  std::unique_ptr<BufferedDestState> bufferedState;
 
   static void imageSinkInitDestination(j_compress_ptr dinfo);
   static int imageSinkEmptyBuffer(j_compress_ptr dinfo);

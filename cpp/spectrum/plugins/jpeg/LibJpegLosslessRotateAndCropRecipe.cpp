@@ -23,10 +23,22 @@ image::Specification LibJpegLosslessRotateAndCropRecipe::perform(
   dctTransformer.setCropRequirement(
       operation.parameters.transformations.cropRequirement);
 
-  // apply execute
-  dctTransformer.applyAndFinish();
+  dctTransformer.setCancelToken(operation.cancelToken);
 
-  // output type matches input type
+  // Must read header before checking MCU alignment
+  dctTransformer.ensureHeaderIsRead();
+
+  // Determine whether the crop is block-aligned. When it is, we use the
+  // fast path (direct DCT rearrangement, writing straight to sink). When
+  // the partial block does not fully cover the target frame, we use the
+  // buffered path which ensures atomicity: output pixels, file tail (EOI),
+  // and completion receipt appear simultaneously or not at all.
+  if (dctTransformer.isCropMcuAligned()) {
+    dctTransformer.applyAndFinish();
+  } else {
+    dctTransformer.applyAndFinishBuffered();
+  }
+
   return image::Specification{
       .size = dctTransformer.getOutputSize(),
       .format = image::formats::Jpeg,

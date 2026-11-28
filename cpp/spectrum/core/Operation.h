@@ -16,6 +16,7 @@
 #include <spectrum/io/IImageSource.h>
 #include <spectrum/requirements/Encode.h>
 
+#include <atomic>
 #include <folly/Optional.h>
 
 namespace facebook {
@@ -48,6 +49,13 @@ struct Operation {
   Codecs codecs;
   Parameters parameters;
   Configuration configuration;
+
+  /**
+   * Optional cancel token shared with the caller. When set to true, the
+   * operation aborts at the next safe checkpoint — the half-written output
+   * is discarded and the source file is untouched.
+   */
+  std::atomic<bool>* cancelToken = nullptr;
 
   std::unique_ptr<codecs::IDecompressor> makeDecompressor(
       const folly::Optional<image::Ratio>& samplingRatio) const;

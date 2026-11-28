@@ -9,6 +9,7 @@
 #include <spectrum/core/Constants.h>
 #include <spectrum/core/SpectrumEnforce.h>
 #include <spectrum/core/utils/Numeric.h>
+#include <spectrum/io/BufferedImageSink.h>
 #include <spectrum/io/IImageSink.h>
 #include <spectrum/io/IImageSource.h>
 #include <spectrum/plugins/jpeg/LibJpegSinkManager.h>
@@ -25,15 +26,15 @@ namespace spectrum {
 namespace plugins {
 namespace jpeg {
 
+namespace error {
+const folly::StringPiece DctTransformCancelled{"dct_transform_cancelled"};
+} // namespace error
+
 namespace /* anonymous */ {
 void libJpegErrorToSpectrumExecption(j_common_ptr libJpegCompressInfo) {
-  // create and throw the jpeg-turbo error message
   char buffer[JMSG_LENGTH_MAX];
-
   (*libJpegCompressInfo->err->format_message)(libJpegCompressInfo, buffer);
-
   buffer[JMSG_LENGTH_MAX - 1] = '\0';
-
   SPECTRUM_ERROR_STRING(codecs::error::CompressorFailure, std::string(buffer));
 }
 } // namespace
@@ -42,22 +43,18 @@ LibJpegDctTransformer::LibJpegDctTransformer(
     io::IImageSource& source,
     io::IImageSink& sink)
     : sourceManager(source), sinkManager(sink) {
-  // set error handling
   libJpegErrorManager.error_exit = libJpegErrorToSpectrumExecption;
   libJpegDecompressInfo.err = jpeg_std_error(&libJpegErrorManager);
   libJpegCompressInfo.err = jpeg_std_error(&libJpegErrorManager);
 
-  // initialize decompress struct
   jpeg_create_decompress(&libJpegDecompressInfo);
   libJpegDecompressInfo.src = sourceManager.getLibJpegSourceManagerPointer();
 
-  // initialize compress struct
   jpeg_create_compress(&libJpegCompressInfo);
   libJpegCompressInfo.dest = sinkManager.getLibJpegDestinationManagerPointer();
 
-  // initialize transform info
-  libJpegTransformInfo.perfect = false; // allow partial MCUs
-  libJpegTransformInfo.trim = true; // allow trimming partial MCUs
+  libJpegTransformInfo.perfect = false;
+  libJpegTransformInfo.trim = true;
   libJpegTransformInfo.force_grayscale = false;
   libJpegTransformInfo.crop = false;
   libJpegTransformInfo.slow_hflip = false;
@@ -68,10 +65,31 @@ LibJpegDctTransformer::~LibJpegDctTransformer() {
   jpeg_destroy_decompress(&libJpegDecompressInfo);
 }
 
+void LibJpegDctTransformer::setCancelToken(std::atomic<bool>* token) {
+  cancelToken = token;
+}
+
+void LibJpegDctTransformer::checkCancelled() {
+  if (cancelled) {
+    if (bufferedSink && !bufferedSink->isCommitted() &&
+        !bufferedSink->isRolledBack()) {
+      bufferedSink->rollback();
+    }
+    SPECTRUM_ERROR_STRING(error::DctTransformCancelled, "transform_cancelled");
+  }
+  if (cancelToken && cancelToken->load()) {
+    cancelled = true;
+    if (bufferedSink && !bufferedSink->isCommitted() &&
+        !bufferedSink->isRolledBack()) {
+      bufferedSink->rollback();
+    }
+    SPECTRUM_ERROR_STRING(error::DctTransformCancelled, "transform_cancelled");
+  }
+}
+
 void LibJpegDctTransformer::ensureHeaderIsRead() {
   if (libJpegDecompressInfo.global_state < DSTATE_INHEADER) {
     jcopy_markers_setup(&libJpegDecompressInfo, JCOPYOPT_ALL);
-
     const auto result = jpeg_read_header(&libJpegDecompressInfo, true);
     SPECTRUM_ERROR_CSTR_IF_NOT(
         JPEG_HEADER_OK == result,
@@ -89,26 +107,68 @@ void LibJpegDctTransformer::setRotateRequirement(
 void LibJpegDctTransformer::setCropRequirement(
     const folly::Optional<requirements::Crop>& cropRequirement) {
   ensureNotFinished();
-
   SPECTRUM_ENFORCE_IF(
       cropRequirement.hasValue() && cropRequirement->mustBeExact);
   this->cropRequirement = cropRequirement;
+}
+
+bool LibJpegDctTransformer::isCropMcuAligned() const {
+  if (!cropRequirement.hasValue()) {
+    return true;
+  }
+
+  const auto& decomp = libJpegDecompressInfo;
+  if (decomp.global_state < DSTATE_INHEADER) {
+    return false;
+  }
+
+  int maxHSamp = 0;
+  int maxVSamp = 0;
+  for (int ci = 0; ci < decomp.num_components; ++ci) {
+    const auto& comp = decomp.comp_info[ci];
+    if (comp.h_samp_factor > maxHSamp) {
+      maxHSamp = comp.h_samp_factor;
+    }
+    if (comp.v_samp_factor > maxVSamp) {
+      maxVSamp = comp.v_samp_factor;
+    }
+  }
+  const int mcuWidth = maxHSamp * DCTSIZE;
+  const int mcuHeight = maxVSamp * DCTSIZE;
+
+  if (mcuWidth <= 0 || mcuHeight <= 0) {
+    return true;
+  }
+
+  image::Size imageSize{
+      static_cast<std::uint32_t>(decomp.image_width),
+      static_cast<std::uint32_t>(decomp.image_height)};
+
+  auto cropRect = image::rectZero;
+  if (rotateRequirement.hasValue()) {
+    const auto rotatedCropRequirement =
+        cropRequirement->rotated(*rotateRequirement, imageSize);
+    const auto rotatedImageSize =
+        imageSize.rotated(rotateRequirement->sanitisedDegrees());
+    cropRect = rotatedCropRequirement.apply(rotatedImageSize);
+  } else {
+    cropRect = cropRequirement->apply(imageSize);
+  }
+
+  return (cropRect.topLeft.x % mcuWidth == 0) &&
+      (cropRect.topLeft.y % mcuHeight == 0);
 }
 
 void LibJpegDctTransformer::applyAndFinish() {
   ensureNotFinished();
   ensureHeaderIsRead();
 
-  // apply rotation and cropping to libJpeg objects
   applyRotationToTransformInfo();
   applyCroppingToTransformInfo();
 
-  // intialize and setup temporary buffers - also verifies arguments
   jtransform_request_workspace(&libJpegDecompressInfo, &libJpegTransformInfo);
 
   jvirt_barray_ptr* srccoefs = jpeg_read_coefficients(&libJpegDecompressInfo);
-
-  // e.g. quant tables
   jpeg_copy_critical_parameters(&libJpegDecompressInfo, &libJpegCompressInfo);
 
   jvirt_barray_ptr* dstcoefs = jtransform_adjust_parameters(
@@ -117,21 +177,75 @@ void LibJpegDctTransformer::applyAndFinish() {
       srccoefs,
       &libJpegTransformInfo);
   jpeg_write_coefficients(&libJpegCompressInfo, dstcoefs);
-  // we re-write parsed metadata to control the specific elements copied; in
-  // particular to avoid copying thumbnail images
   writeMetadata(libJpegCompressInfo, readMetadata(libJpegDecompressInfo));
 
-  // will finally apply the transformations (e.g. rotating in place)
   jtransform_execute_transformation(
       &libJpegDecompressInfo,
       &libJpegCompressInfo,
       srccoefs,
       &libJpegTransformInfo);
 
-  // finish
   jpeg_finish_compress(&libJpegCompressInfo);
   jpeg_finish_decompress(&libJpegDecompressInfo);
   isFinished = true;
+}
+
+void LibJpegDctTransformer::applyAndFinishBuffered() {
+  ensureNotFinished();
+  ensureHeaderIsRead();
+
+  checkCancelled();
+
+  applyRotationToTransformInfo();
+  applyCroppingToTransformInfo();
+
+  jtransform_request_workspace(&libJpegDecompressInfo, &libJpegTransformInfo);
+
+  jvirt_barray_ptr* srccoefs = jpeg_read_coefficients(&libJpegDecompressInfo);
+  jpeg_copy_critical_parameters(&libJpegDecompressInfo, &libJpegCompressInfo);
+
+  jvirt_barray_ptr* dstcoefs = jtransform_adjust_parameters(
+      &libJpegDecompressInfo,
+      &libJpegCompressInfo,
+      srccoefs,
+      &libJpegTransformInfo);
+
+  checkCancelled();
+
+  bufferedSink = std::make_unique<io::BufferedImageSink>(
+      sinkManager.getWrappedSink());
+  libJpegCompressInfo.dest =
+      sinkManager.createBufferedDestinationManager(*bufferedSink);
+
+  jpeg_write_coefficients(&libJpegCompressInfo, dstcoefs);
+
+  checkCancelled();
+
+  writeMetadata(libJpegCompressInfo, readMetadata(libJpegDecompressInfo));
+
+  checkCancelled();
+
+  jtransform_execute_transformation(
+      &libJpegDecompressInfo,
+      &libJpegCompressInfo,
+      srccoefs,
+      &libJpegTransformInfo);
+
+  checkCancelled();
+
+  jpeg_finish_compress(&libJpegCompressInfo);
+  jpeg_finish_decompress(&libJpegDecompressInfo);
+
+  checkCancelled();
+
+  // Atomically commit all output (pixels + EOI marker) to the real sink.
+  // From this point, output bytes, file tail, and completion are simultaneous.
+  bufferedSink->commit();
+  isFinished = true;
+}
+
+void LibJpegDctTransformer::cancel() {
+  cancelled = true;
 }
 
 void LibJpegDctTransformer::applyRotationToTransformInfo() {
@@ -151,9 +265,6 @@ void LibJpegDctTransformer::applyRotationToTransformInfo() {
 }
 
 void LibJpegDctTransformer::applyCroppingToTransformInfo() {
-  // LibJpeg first rotates and then crops. However in Spectrum we have the
-  // cropping coordinates refer to the input image. Therefore we need to rotate
-  // them in these cases.
   if (cropRequirement.hasValue()) {
     image::Size imageSize{
         static_cast<std::uint32_t>(libJpegDecompressInfo.image_width),

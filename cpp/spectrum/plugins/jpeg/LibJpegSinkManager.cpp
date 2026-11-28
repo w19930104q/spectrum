@@ -21,7 +21,6 @@ namespace plugins {
 namespace jpeg {
 
 LibJpegSinkManager::LibJpegSinkManager(io::IImageSink& sink) : sink(sink) {
-  // register static hooks
   libJpegDestinationManager.init_destination =
       LibJpegSinkManager::imageSinkInitDestination;
   libJpegDestinationManager.empty_output_buffer =
@@ -29,7 +28,6 @@ LibJpegSinkManager::LibJpegSinkManager(io::IImageSink& sink) : sink(sink) {
   libJpegDestinationManager.term_destination =
       LibJpegSinkManager::imageSinkTermDestination;
 
-  // set initial buffer state
   libJpegDestinationManager.next_output_byte = buffer.data();
   libJpegDestinationManager.free_in_buffer = buffer.size();
 }
@@ -39,31 +37,71 @@ LibJpegSinkManager::getLibJpegDestinationManagerPointer() {
   return &libJpegDestinationManager;
 }
 
-void LibJpegSinkManager::imageSinkInitDestination(j_compress_ptr /* unused */) {
-  // ignore (life cycle outside libjpeg's scope)
+io::IImageSink& LibJpegSinkManager::getWrappedSink() {
+  return sink;
 }
+
+jpeg_destination_mgr*
+LibJpegSinkManager::createBufferedDestinationManager(
+    io::IImageSink& bufferedSink) {
+  bufferedState = std::make_unique<BufferedDestState>();
+  bufferedState->sink = &bufferedSink;
+
+  bufferedState->mgr.init_destination = [](j_compress_ptr cinfo) {
+    auto state = reinterpret_cast<BufferedDestState*>(cinfo->dest);
+    state->mgr.next_output_byte = state->buffer.data();
+    state->mgr.free_in_buffer = state->buffer.size();
+  };
+
+  bufferedState->mgr.empty_output_buffer = [](j_compress_ptr cinfo) -> int {
+    auto state = reinterpret_cast<BufferedDestState*>(cinfo->dest);
+    if (state->sink) {
+      const auto& buf = state->buffer;
+      static_assert(sizeof(JOCTET) == sizeof(char),
+                    "JOCTET and char have different size");
+      state->sink->write(reinterpret_cast<const char*>(buf.data()), buf.size());
+    }
+    state->mgr.next_output_byte = state->buffer.data();
+    state->mgr.free_in_buffer = state->buffer.size();
+    return true;
+  };
+
+  bufferedState->mgr.term_destination = [](j_compress_ptr cinfo) {
+    auto state = reinterpret_cast<BufferedDestState*>(cinfo->dest);
+    if (state->sink) {
+      const auto& buf = state->buffer;
+      const auto freeBytes = state->mgr.free_in_buffer;
+      const auto bytesToWrite = buf.size() - freeBytes;
+      if (bytesToWrite > 0) {
+        static_assert(sizeof(JOCTET) == sizeof(char),
+                      "JOCTET and char have different size");
+        state->sink->write(
+            reinterpret_cast<const char*>(buf.data()), bytesToWrite);
+      }
+    }
+  };
+
+  bufferedState->mgr.next_output_byte = bufferedState->buffer.data();
+  bufferedState->mgr.free_in_buffer = bufferedState->buffer.size();
+
+  return &bufferedState->mgr;
+}
+
+void LibJpegSinkManager::imageSinkInitDestination(j_compress_ptr) {}
 
 int LibJpegSinkManager::imageSinkEmptyBuffer(j_compress_ptr cinfo) {
   auto dest = reinterpret_cast<LibJpegSinkManager*>(cinfo->dest);
-
-  // this hook should ignore the `free_in_buffer` field and always write
-  // the entire buffer
   const std::size_t bytesToWrite = dest->buffer.size();
   writeBufferToSink(dest, dest->sink, bytesToWrite);
-
   return true;
 }
 
 void LibJpegSinkManager::imageSinkTermDestination(j_compress_ptr cinfo) {
   auto dest = reinterpret_cast<LibJpegSinkManager*>(cinfo->dest);
-
   const std::size_t freeBytes = dest->libJpegDestinationManager.free_in_buffer;
   SPECTRUM_ENFORCE_IF_NOT(dest->buffer.size() >= freeBytes);
-
   const std::size_t bytesToWrite = dest->buffer.size() - freeBytes;
   SPECTRUM_ENFORCE_IF_NOT(bytesToWrite <= dest->buffer.size());
-
-  // flush remaining buffer
   writeBufferToSink(dest, dest->sink, bytesToWrite);
 }
 
@@ -73,7 +111,6 @@ void LibJpegSinkManager::writeBufferToSink(
     const std::size_t bytesToWrite) {
   static_assert(
       sizeof(JOCTET) == sizeof(char), "JOCTET and char have different size");
-
   SPECTRUM_ENFORCE_IF_NOT(bytesToWrite <= sinkManager->buffer.size());
   imageSink.write(
       reinterpret_cast<char*>(sinkManager->buffer.data()), bytesToWrite);
